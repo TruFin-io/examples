@@ -128,6 +128,7 @@ const stakePoolProgram = new PublicKey("SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNak
 
 // The transient stake account at the recorded seed (derived as in Step 2, with
 // validator.transient_seed_suffix) and the validator stake account (Step 3)
+// validatorVoteAccount: the vote account of the validator you deposit to
 const [{ value: transient }, { value: validatorStake }, { epoch }] = await Promise.all([
   connection.getParsedAccountInfo(recordedTransientStakeAccount),
   connection.getParsedAccountInfo(validatorStakeAccount),
@@ -147,8 +148,26 @@ const mergeable =
 
 let mergeIx: TransactionInstruction | undefined;
 if (mergeable) {
-  // UpdateValidatorListBalance: [6, start_index (u32 LE), no_merge (0 = merge)]. start_index is the validator's
-  // position in the on-chain validator list account, counting removed entries
+  // start_index is the validator's position in the raw validator list account, counting removed entries; the decoded
+  // list drops those, so do not use its index. Entry count: u32 at byte 5; entries: 73 bytes each from byte 9; vote
+  // account: byte 41 of an entry
+  const validatorListAccount = await connection.getAccountInfo(
+    new PublicKey("8M7ZbLikHJdeU6iKzZxWJ8zHy1ozX65Zk2GBVcmFVnXe")
+  );
+  const list = validatorListAccount!.data;
+  let startIndex = -1;
+  for (let i = 0; i < list.readUInt32LE(5); i++) {
+    const voteStart = 9 + i * 73 + 41;
+    if (validatorVoteAccount.toBuffer().equals(list.subarray(voteStart, voteStart + 32))) {
+      startIndex = i;
+      break;
+    }
+  }
+  if (startIndex === -1) {
+    throw new Error(`Validator ${validatorVoteAccount} is not in the stake pool's validator list`);
+  }
+
+  // UpdateValidatorListBalance: [6, start_index (u32 LE), no_merge (0 = merge)]
   const data = Buffer.alloc(6);
   data.writeUInt8(6, 0);
   data.writeUInt32LE(startIndex, 1);
@@ -192,7 +211,7 @@ First, set up your development environment:
 # Install dependencies
 # `@coral-xyz/anchor` works with only V1 of `@solana/web3.js`
 
-bun add @coral-xyz/anchor@0.28.0 @solana/web3.js@1.87.6 @solana/spl-token@0.3.9 @solana/spl-stake-pool@1.1.8
+bun add @coral-xyz/anchor@0.28.0 @solana/web3.js@1.87.6 @solana/spl-token@0.3.9
 ```
 
 Before depositing, ensure you have:
