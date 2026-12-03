@@ -104,6 +104,100 @@ deposit. Both seeds are 64-bit values, so keep them as `BN` (or `bigint`), never
 If a transient stake account is created or merged between reading the validator list and the transaction landing, the
 deposit fails with `InvalidSeeds`; read the validator list again and rebuild the transaction.
 
+A leftover transient stake account needs one more step. Anyone can run the stake pool's `UpdateValidatorListBalance`
+with `no_merge` on a validator whose transient stake was activated (or, after a decrease, deactivated) in an earlier
+epoch. The transient stake account then stays unmerged, and the stake pool program refuses to add to it, so deposits to
+that validator fail for the rest of the epoch. In that case, send `UpdateValidatorListBalance` with `no_merge` off for
+just that validator (it is permissionless) before the deposit, in the same transaction, and pass a fresh random
+transient seed, as a merged seed must never be reused. The example scripts do this with `depositTransientSeed` in
+[mergeLeftoverTransientInstruction.ts](../utils/mergeLeftoverTransientInstruction.ts).
+
+A transient stake account can be merged when it was last activated (or, after a decrease, deactivated) in an earlier
+epoch, and the validator's own stake account is delegated and not deactivating:
+
+```typescript
+import {
+  StakeProgram,
+  SYSVAR_CLOCK_PUBKEY,
+  SYSVAR_STAKE_HISTORY_PUBKEY,
+  TransactionInstruction,
+} from "@solana/web3.js";
+
+const NOT_DEACTIVATING = "18446744073709551615"; // u64::MAX
+const stakePoolProgram = new PublicKey("SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy");
+
+// The transient stake account at the recorded seed (derived as in Step 2, with
+// validator.transient_seed_suffix) and the validator stake account (Step 3)
+// validatorVoteAccount: the vote account of the validator you deposit to
+const [{ value: transient }, { value: validatorStake }, { epoch }] = await Promise.all([
+  connection.getParsedAccountInfo(recordedTransientStakeAccount),
+  connection.getParsedAccountInfo(validatorStakeAccount),
+  connection.getEpochInfo(),
+]);
+const transientDelegation = (transient?.data as any)?.parsed?.info?.stake?.delegation;
+const validatorDelegation = (validatorStake?.data as any)?.parsed?.info?.stake?.delegation;
+const lastChangeEpoch =
+  transientDelegation?.deactivationEpoch === NOT_DEACTIVATING
+    ? transientDelegation?.activationEpoch
+    : transientDelegation?.deactivationEpoch;
+const mergeable =
+  !new BN(validator.transient_stake_lamports.toString()).isZero() &&
+  transientDelegation !== undefined &&
+  Number(lastChangeEpoch) < epoch &&
+  validatorDelegation?.deactivationEpoch === NOT_DEACTIVATING;
+
+let mergeIx: TransactionInstruction | undefined;
+if (mergeable) {
+  // start_index is the validator's position in the raw validator list account, counting removed entries; the decoded
+  // list drops those, so do not use its index. Entry count: u32 at byte 5; entries: 73 bytes each from byte 9; vote
+  // account: byte 41 of an entry
+  const validatorListAccount = await connection.getAccountInfo(
+    new PublicKey("8M7ZbLikHJdeU6iKzZxWJ8zHy1ozX65Zk2GBVcmFVnXe")
+  );
+  const list = validatorListAccount!.data;
+  let startIndex = -1;
+  for (let i = 0; i < list.readUInt32LE(5); i++) {
+    const voteStart = 9 + i * 73 + 41;
+    if (validatorVoteAccount.toBuffer().equals(list.subarray(voteStart, voteStart + 32))) {
+      startIndex = i;
+      break;
+    }
+  }
+  if (startIndex === -1) {
+    throw new Error(`Validator ${validatorVoteAccount} is not in the stake pool's validator list`);
+  }
+
+  // UpdateValidatorListBalance: [6, start_index (u32 LE), no_merge (0 = merge)]
+  const data = Buffer.alloc(6);
+  data.writeUInt8(6, 0);
+  data.writeUInt32LE(startIndex, 1);
+  data.writeUInt8(0, 5);
+  mergeIx = new TransactionInstruction({
+    programId: stakePoolProgram,
+    keys: [
+      { pubkey: new PublicKey("EyKyx9LKz7Qbp6PSbBRoMdt8iNYp8PvFVupQTQRMY9AM"), isSigner: false, isWritable: false }, // stake pool
+      { pubkey: new PublicKey("Gq5an4FHyTght92zUF1RjNoZ8Pms7md7hRfGVHeswZku"), isSigner: false, isWritable: false }, // withdraw authority
+      { pubkey: new PublicKey("8M7ZbLikHJdeU6iKzZxWJ8zHy1ozX65Zk2GBVcmFVnXe"), isSigner: false, isWritable: true }, // validator list
+      { pubkey: new PublicKey("EDKjf7YhYZyZriHrepRZEXNjwAen9aJwqToiWWqKf9yU"), isSigner: false, isWritable: true }, // reserve
+      { pubkey: SYSVAR_CLOCK_PUBKEY, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_STAKE_HISTORY_PUBKEY, isSigner: false, isWritable: false },
+      { pubkey: StakeProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: validatorStakeAccount, isSigner: false, isWritable: true },
+      { pubkey: recordedTransientStakeAccount, isSigner: false, isWritable: true },
+    ],
+    data,
+  });
+}
+// Send mergeIx (if any) before the deposit instruction, in the same transaction
+```
+
+A transient deactivating this epoch (a decrease in flight) cannot be merged yet, and the stake pool program only adds a
+deposit to a transient that is activating, so a deposit to that validator fails until the next epoch. Pick another
+validator, or retry next epoch.
+
+A validator whose own stake account is deactivating or inactive cannot take a deposit: the Staker rejects it with
+`ValidatorStakeNotActive` (error 6014). Skip the merge for such a validator, as the stake program would refuse it.
+
 ## Integration Guide
 
 This section explains how to integrate the deposit-to-specific-validator functionality into your application using
@@ -213,10 +307,12 @@ import { randomBytes } from "node:crypto";
 // The validator's entry in the stake pool's validator list
 const validator = ...
 
-// Transient seed: the recorded seed while transient stake is in flight, a fresh random seed otherwise
-const transientSeed = new BN(validator.transient_stake_lamports.toString()).isZero()
-  ? new BN(randomBytes(8))
-  : new BN(validator.transient_seed_suffix.toString());
+// Transient seed: a fresh random seed when a leftover transient is merged first (mergeIx, see section 5) or no
+// transient stake is in flight, the recorded seed otherwise
+const transientSeed =
+  mergeIx || new BN(validator.transient_stake_lamports.toString()).isZero()
+    ? new BN(randomBytes(8))
+    : new BN(validator.transient_seed_suffix.toString());
 
 // Ephemeral seed: a fresh random seed on every deposit
 const ephemeralSeed = new BN(randomBytes(8));
@@ -303,7 +399,7 @@ const depositIx = await program.methods
     referralFeeTokenAccount: new PublicKey("5aiXfi3RnfXY3FKEQXPtLXxTC7DA3xn2NZPcQvhRPtod"),
 
     // === Program Accounts ===
-    program: new PublicKey("3Gu6VvL43rRGUodheyitHuYGqsT7qLkuYjwjwC9V2mTU"),
+    program: new PublicKey("6EZAJVrNQdnBJU6ULxXSDaEoK6fN7C3iXTCkZKRWDdGM"),
   })
   .instruction();
 ```
@@ -344,10 +440,12 @@ import { randomBytes } from "node:crypto";
 // The validator's entry in the stake pool's validator list
 const validator = ...
 
-// Transient seed: the recorded seed while transient stake is in flight, a fresh random seed otherwise
-const transientSeed = new BN(validator.transient_stake_lamports.toString()).isZero()
-  ? new BN(randomBytes(8))
-  : new BN(validator.transient_seed_suffix.toString());
+// Transient seed: a fresh random seed when a leftover transient is merged first (mergeIx, see section 5) or no
+// transient stake is in flight, the recorded seed otherwise
+const transientSeed =
+  mergeIx || new BN(validator.transient_stake_lamports.toString()).isZero()
+    ? new BN(randomBytes(8))
+    : new BN(validator.transient_seed_suffix.toString());
 
 // Ephemeral seed: a fresh random seed on every deposit
 const ephemeralSeed = new BN(randomBytes(8));
